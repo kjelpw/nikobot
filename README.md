@@ -334,6 +334,23 @@ history. With `remix = True` in `secrets.py`:
   so replies make a bit more sense while staying random (the owner,
   2026-11-23: "slightly weight the messages towards something that makes
   more sense rather than just pulling random").
+- **Stickers** (the owner, 2026-12-05: "nikobot should be able to use stickers
+  (limited to stickers from the server it is messaging in of course)"): a ping
+  reply can be one of the server's own stickers instead of a line, sent on its
+  own as the reply. Only the stickers of the server the reply goes to: never
+  another server's, never Discord's built-in ones, and none the server has
+  lost with a boost level. How often:
+  - always when the ping asks for one ("send a sticker", "sleepy sticker pls");
+  - 40% when the ping is a sticker itself, or shares a word with a sticker's
+    name or emoji tag ("so sleepy" fits CatSleep, "crying" fits a
+    `crying_cat_face` tag), and then it's one of those that fit. A word that
+    fits most of the set ("cat") doesn't count;
+  - 5% otherwise (the servers have about five stickers each, so a bigger
+    share would repeat them fast).
+  It doesn't send the same one twice in a row in a server, or the one in the
+  ping, while there are others. If Discord refuses the sticker, the reply is a
+  line as usual. Chime-ins and emoji reactions never use stickers. The log says
+  only `chat: remix sticker`; the startup log gives each server's sticker count.
 - **Emoji reactions** (`react_chance` per message, 3% here): on its own roll,
   apart from any reply (the owner, 2026-11-23: "it should also sometimes react
   to messages ... a separate roll"), it adds an emoji reaction to someone's

@@ -39,6 +39,12 @@ Rules this file enforces (the owner's, 2026-11-18):
   servers.
 - Emoji in replies (with_emoji, the owner 2026-11-23: "more emojis in messages
   please!"): half of remix text replies end with one of the server's emoji.
+- Stickers (sticker_for, the owner 2026-12-05: "nikobot should be able to use
+  stickers (limited to stickers from the server it is messaging in of
+  course)"): a remix ping reply can be one of that server's own stickers
+  instead of a line, always when the ping asks for one. Only the stickers of
+  the server the reply goes to (server_stickers), never another server's and
+  never Discord's own; ping replies only, never chime-ins or reactions.
 - Emoji reactions (maybe_react, the owner 2026-11-23): at `react_chance` per
   person's message, on its own roll apart from any reply, an emoji this server
   uses (custom ones only if it still has them). Never on serious, crisis or
@@ -417,6 +423,16 @@ def with_emoji(text: str, current, guild, context: str | None) -> str:
     return f"{text} {str(emoji) * times}"
 
 
+def server_stickers(guild) -> list:
+    """The stickers this server has that can be sent now: its own only (the owner,
+    2026-12-05: "limited to stickers from the server it is messaging in"), none it
+    lost with a boost level."""
+    if guild is None:
+        return []
+    return [s for s in getattr(guild, "stickers", None) or ()
+            if getattr(s, "guild_id", None) == guild.id and getattr(s, "available", False)]
+
+
 def message_record(message) -> str:
     """One JSON line describing a message, for the message log."""
     return json.dumps(message_dict(message), ensure_ascii=False)
@@ -609,6 +625,7 @@ class Nikobot(commands.Bot):
         self.remixes: dict[int, remix.Remix] = {}
         self.react_chance = react_chance
         self.react_last: dict[int, float] = {}  # channel -> when it last got a reaction
+        self.sticker_last: dict[int, int] = {}  # server -> the sticker it sent last
         self.history_task: asyncio.Task | None = None
         # One lore per server, each learned only from that server's channels
         # and used only there (lore-<guild id>.json in the bot's volume).
@@ -877,10 +894,16 @@ class Nikobot(commands.Bot):
 
         Pictures are never re-posted as they were: they come remixed, through
         imagine.py (the owner, 2026-11-23: "nikobots images should be remixed images").
+        Now and then it's one of this server's stickers instead (sticker_for).
         """
         reply = current.reply(trigger.text, random)
+        sticker = self.sticker_for(message)
         async with message.channel.typing():
             await asyncio.sleep(random.uniform(*REMIX_DELAY_S))
+        if sticker is not None and await self.send_sticker(message.channel, sticker, message):
+            self.sticker_last[message.guild.id] = sticker.id
+            log.info("chat: remix sticker")
+            return
         text = reply.text if reply is not None else None
         if not text or safety.has_slur(text):  # the lines are filtered going in; this is belt and braces
             reply = current.reply(None, random, reactions=False)
@@ -895,6 +918,29 @@ class Nikobot(commands.Bot):
         log.info("chat: remix %s, %d chars", reply.kind, len(text))
         if self.image_replies is not None and reply.kind != "gif":  # now and then a drawn picture too (#29)
             await self.image_replies.follow_up(self, message, [trigger], text, reply_msg=sent)
+
+    def sticker_for(self, message: discord.Message):
+        """One of this server's own stickers to answer the ping with, or None (remix.pick_sticker).
+
+        Always one when the ping asks for a sticker; more often when the ping is a
+        sticker itself or shares a word with one. Not the one it sent last in this
+        server, nor the one in the ping, while there are others.
+        """
+        guild = message.guild
+        said = persona.clean_text(message.content, self.user.id)
+        got = {s.id for s in message.stickers}
+        last = self.sticker_last.get(guild.id)
+        avoid = got | ({last} if last is not None else set())
+        return remix.pick_sticker(server_stickers(guild), said, random, got_one=bool(got), avoid=avoid)
+
+    async def send_sticker(self, channel, sticker, reply_to: discord.Message) -> bool:
+        """A sticker as the reply, with no text. False if Discord refused it (gone meanwhile, say)."""
+        try:
+            await channel.send(stickers=[sticker], reference=reply_to.to_reference(fail_if_not_exists=False))
+        except discord.HTTPException as exc:
+            log.warning("could not send a sticker (HTTP %s)", exc.status)
+            return False
+        return True
 
     async def maybe_react(self, message: discord.Message) -> None:
         """Now and then an emoji reaction on someone's message, on its own roll apart
@@ -1007,10 +1053,11 @@ class Nikobot(commands.Bot):
         log.info("emoji reactions %s", f"on, {self.react_chance:.0%} per message" if self.react_chance else "off")
         for guild in self.guilds:
             log.info(
-                "in guild %s (%s): %s",
+                "in guild %s (%s): %s, %d sticker(s) to use",
                 guild.id,
                 guild.name,
                 "allowed" if guild.id in self.allowed_guilds else "NOT allowed - ignoring it",
+                len(server_stickers(guild)),
             )
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
