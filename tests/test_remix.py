@@ -473,3 +473,126 @@ def test_remix_replies_and_chime_ins_get_emoji_but_gifs_dont():
     assert 'if reply.kind != "gif":' in src and "with_emoji(text, current, message.guild" in src
     assert "with_emoji(picked.text" in inspect.getsource(bot.Nikobot.maybe_chime)
     assert "pick_emoji(current, message.guild, text)" in inspect.getsource(bot.Nikobot.maybe_react)
+
+
+# --- stickers (the owner, 2026-12-05: "nikobot should be able to use stickers (limited
+# to stickers from the server it is messaging in of course)") ------------------------
+
+def _sticker(i, name, tag="", guild=HOME, available=True):
+    return SimpleNamespace(id=i, name=name, emoji=tag, guild_id=guild, available=available)
+
+
+# the shape of one server's set on 2026-12-05 (made-up names, no ids)
+CATS = [_sticker(1, "CatSleep", "sleeping"), _sticker(2, "CatDrink", "tropical_drink"),
+        _sticker(3, "CatCry", "crying_cat_face"), _sticker(4, "CatFire", "fire"),
+        _sticker(5, "DogSleep", "sleeping")]
+
+
+def test_sticker_words_split_names_and_tags():
+    assert remix.sticker_words(_sticker(1, "CatSleep", "sleeping")) == {"cat", "sleep", "sleeping"}
+    assert remix.sticker_words(_sticker(2, "Frog in a jar", "drooling_face")) == {"frog", "jar", "drooling", "face"}
+    assert remix.sticker_words(_sticker(3, "Blank stare", "123456789012345678")) == {"blank", "stare"}
+    assert remix.sticker_words(_sticker(4, "Smoke Break", "🚬")) == {"smoke", "break"}
+
+
+def test_related_stickers_lean_on_meaning_words():
+    names = lambda found: [s.name for s in found]  # noqa: E731
+    assert names(remix.related_stickers(CATS, "im so sleepy")) == ["CatSleep", "DogSleep"]
+    assert names(remix.related_stickers(CATS, "why are you crying")) == ["CatCry"]
+    assert names(remix.related_stickers(CATS, "this is fire")) == ["CatFire"]
+    assert remix.related_stickers(CATS, "cat what's up") == []  # fits most of them: says nothing
+    assert remix.related_stickers(CATS, "what category is it") == []  # "cat" is too far from "category"
+    weed = [_sticker(9, "Smoke Break", "🚬"), _sticker(8, "lounge", "stuck_out_tongue")]
+    assert names(remix.related_stickers(weed, "time for a 🚬")) == ["Smoke Break"]
+    assert remix.related_stickers([], "sleepy") == []
+
+
+def test_pick_sticker_odds():
+    rng = random.Random(21)
+    asked = [remix.pick_sticker(CATS, "send a sticker", rng) for _ in range(100)]
+    assert all(s is not None for s in asked)  # asked for one: always
+    sleepy = [remix.pick_sticker(CATS, "send a sleepy sticker", rng) for _ in range(100)]
+    assert {s.name for s in sleepy} == {"CatSleep", "DogSleep"}
+    hinted = [remix.pick_sticker(CATS, "so sleepy rn", rng) for _ in range(1000)]
+    got = [s for s in hinted if s is not None]
+    assert 300 < len(got) < 500 and {s.name for s in got} == {"CatSleep", "DogSleep"}
+    plain = [remix.pick_sticker(CATS, "what do you think about trains", rng) for _ in range(2000)]
+    assert 50 < sum(s is not None for s in plain) < 160  # about 5%
+    answered = [remix.pick_sticker(CATS, "", rng, got_one=True) for _ in range(1000)]
+    assert 300 < sum(s is not None for s in answered) < 500  # a sticker ping: a sticker back, often
+    assert remix.pick_sticker([], "send a sticker", rng) is None
+
+
+def test_pick_sticker_avoids_the_last_one_while_others_are_left():
+    rng = random.Random(22)
+    picks = {remix.pick_sticker(CATS, "sticker pls", rng, avoid={1, 2}).id for _ in range(200)}
+    assert picks == {3, 4, 5}
+    only = [_sticker(7, "Lonely")]
+    assert remix.pick_sticker(only, "sticker", rng, avoid={7}).id == 7  # the only one: still sent
+
+
+def test_only_this_servers_own_sendable_stickers():
+    guild = SimpleNamespace(id=HOME, stickers=[_sticker(1, "Mine"), _sticker(2, "Theirs", guild=OTHER),
+                                               _sticker(3, "Locked", available=False)])
+    assert [s.name for s in bot.server_stickers(guild)] == ["Mine"]
+    assert bot.server_stickers(SimpleNamespace(id=HOME)) == []
+    assert bot.server_stickers(None) == []
+
+
+def _sticker_bot(sent, fail=False):
+    async def send_sticker(channel, sticker, reply_to):
+        if fail:
+            return False
+        sent.append(("sticker", sticker.name))
+        return True
+
+    async def send(channel, text, reply_to):
+        sent.append(("text", text))
+
+    nb = SimpleNamespace(user=SimpleNamespace(id=1), sticker_last={}, image_replies=None,
+                         send_sticker=send_sticker, send=send)
+    nb.sticker_for = lambda m: bot.Nikobot.sticker_for(nb, m)
+    return nb
+
+
+def _sticker_ping(content, stickers=(), guild_stickers=CATS):
+    class Typing:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+    return SimpleNamespace(content=content, stickers=list(stickers),
+                           guild=SimpleNamespace(id=HOME, stickers=list(guild_stickers), emojis=[]),
+                           channel=SimpleNamespace(typing=Typing))
+
+
+def test_a_ping_asking_for_a_sticker_gets_this_servers_sticker(monkeypatch):
+    import asyncio
+    import persona
+    monkeypatch.setattr(remix, "MIN_LINES", 1)
+    monkeypatch.setattr(bot, "REMIX_DELAY_S", (0, 0))
+    current = remix.Remix.build([rec(i, f"line number {i} about trains") for i in range(5)], HOME)
+    sent = []
+    nb = _sticker_bot(sent)
+    msg = _sticker_ping("<@1> send a sleepy sticker")
+    asyncio.run(bot.Nikobot.remix_reply(nb, msg, current, persona.Line("Pal", "send a sleepy sticker")))
+    assert sent and sent[0][0] == "sticker" and sent[0][1] in ("CatSleep", "DogSleep")
+    assert nb.sticker_last[HOME] in (1, 5)
+    # no stickers in this server: a line instead, never another server's
+    sent.clear()
+    bare = _sticker_ping("<@1> send a sticker", guild_stickers=[_sticker(9, "Theirs", guild=OTHER)])
+    asyncio.run(bot.Nikobot.remix_reply(nb, bare, current, persona.Line("Pal", "send a sticker")))
+    assert sent and sent[0][0] == "text"
+    # Discord refused it: a line instead
+    sent.clear()
+    refused = _sticker_bot(sent, fail=True)
+    asyncio.run(bot.Nikobot.remix_reply(refused, msg, current, persona.Line("Pal", "send a sleepy sticker")))
+    assert sent and sent[0][0] == "text"
+
+
+def test_stickers_are_ping_replies_only():
+    assert "sticker" not in inspect.getsource(bot.Nikobot.maybe_chime)
+    assert "sticker" not in inspect.getsource(bot.Nikobot.maybe_react)
+    src = inspect.getsource(bot.Nikobot.sticker_for)
+    assert "server_stickers(guild)" in src

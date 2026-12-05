@@ -12,6 +12,8 @@ Three kinds of reply, all from one server's history (history.py), never another'
   one to three times. It ends where the last line ended, so it ends naturally.
 - replay: a short real line, as is.
 - reaction: a GIF link someone posted (from NSFW channels too, where they're allowed).
+A ping can also get one of the server's own stickers instead (pick_sticker; the
+bot sends it, from that server's sticker list only, never another server's).
 Pictures are never re-posted as they were. The server's pictures (non-NSFW
 channels only) are kept as sources for imagine.py, which remixes one with the
 image model (the owner, 2026-11-23: "nikobots images should be remixed images").
@@ -67,6 +69,15 @@ ECHO_MIN_CHARS = 12  # a ping this long found inside a reply (or the reverse) is
 # preferring ones used next to the message's words.
 RELATED_EMOJI_SHARE = 0.7
 TOP_EMOJI = 15
+# Stickers (bot.remix_reply; the owner, 2026-12-05: "nikobot should be able to use
+# stickers (limited to stickers from the server it is messaging in of course)"):
+# a ping reply that is one of the server's own stickers instead of a line. Every
+# time when the ping asks for one; more often when the ping is a sticker itself or
+# shares a word with one ("sleepy" -> CatSleep); otherwise now and then. The
+# servers have only a handful each (5 apiece, 2026-12-05), so the plain share is small.
+STICKER_SHARE = 0.05
+STICKER_HINT_SHARE = 0.4
+STICKER_NEAR_LETTERS = 3  # "sleep"/"sleepy", "cry"/"crying": one word starts the other, this close
 
 # --- sizes ----------------------------------------------------------------------------
 MAX_LINES = 60_000  # most recent usable lines kept per server
@@ -103,6 +114,8 @@ _EMOJI_PART = r"[\u2600-\u27BF\U0001F300-\U0001FAFF][\uFE0F\U0001F3FB-\U0001F3FF
 EMOJI = re.compile(
     rf"<a?:\w{{2,32}}:\d{{15,21}}>|[\U0001F1E6-\U0001F1FF]{{2}}|{_EMOJI_PART}(?:\u200D{_EMOJI_PART})*"
 )
+_STICKER_ASK = re.compile(r"\bstickers?\b", re.IGNORECASE)
+_NAME_PART = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")  # "CatSleep", "crying_cat_face"
 _PUNCT = string.punctuation + "“”‘’…"
 _STOP = frozenset(
     "a an the i im i'm me my you your u ur he she it its it's we they them is are was were be been am do does did "
@@ -376,6 +389,63 @@ class Remix:
         pool = near if near and rng.random() < RELATED_EMOJI_SHARE else Counter(dict(self.emoji.most_common(TOP_EMOJI)))
         emoji = sorted(pool)
         return rng.choices(emoji, [pool[e] for e in emoji])[0]
+
+
+def sticker_words(sticker) -> set[str]:
+    """A sticker's words: its name split at spaces, underscores and camelCase ("CatSleep"
+    -> cat, sleep), plus its tag's, the emoji name Discord keeps for it ("crying_cat_face")."""
+    parts = _NAME_PART.findall(f"{getattr(sticker, 'name', '') or ''} {getattr(sticker, 'emoji', '') or ''}")
+    words = {p.lower() for p in parts if len(p) > 2 and not p.isdigit()}
+    return words - _STOP - {"sticker", "stickers"}
+
+
+def _alike(a: str, b: str) -> bool:
+    short, long = sorted((a, b), key=len)
+    return short == long or (len(short) >= 3 and long.startswith(short)
+                             and len(long) - len(short) <= STICKER_NEAR_LETTERS)
+
+
+def related_stickers(stickers: list, text: str | None) -> list:
+    """The stickers that share a word with the text, or whose emoji tag is in it.
+
+    A word that fits most of them says nothing ("cat" fits CatSleep, CatCry,
+    CatFire and CatDrink), so a word counts only if it fits half of them or fewer.
+    """
+    limit = max(1, len(stickers) // 2)
+    hits: set[int] = set()
+    for w in content_words(text):
+        fits = [i for i, s in enumerate(stickers) if any(_alike(w, x) for x in sticker_words(s))]
+        if len(fits) <= limit:
+            hits.update(fits)
+    for i, s in enumerate(stickers):
+        tag = getattr(s, "emoji", None) or ""
+        if tag and not tag.isascii() and tag in (text or ""):
+            hits.add(i)
+    return [s for i, s in enumerate(stickers) if i in hits]
+
+
+def pick_sticker(stickers, text: str | None, rng, got_one: bool = False, avoid=()) -> object | None:
+    """One of the server's stickers to answer a ping with, or None (a line then).
+
+    `stickers` are the server's own (bot.server_stickers); `text` is what the ping
+    says; `got_one` when the ping is a sticker itself; `avoid` holds sticker ids
+    not to use while others are left (the one just sent, the one in the ping).
+    """
+    stickers = list(stickers or ())
+    if not stickers:
+        return None
+    related = related_stickers(stickers, text)
+    if _STICKER_ASK.search(text or ""):
+        chance = 1.0
+    elif related or got_one:
+        chance = STICKER_HINT_SHARE
+    else:
+        chance = STICKER_SHARE
+    if rng.random() >= chance:
+        return None
+    pool = related or stickers
+    fresh = [s for s in pool if getattr(s, "id", None) not in avoid]
+    return rng.choice(fresh or pool)
 
 
 def _plain(text: str | None) -> str:
